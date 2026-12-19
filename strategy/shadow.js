@@ -4,17 +4,25 @@ import { canOpen, entryRange, evaluateEntry, evaluateExit, lockPoc, positionLegs
 
 export function planShadowEntry({ signal, snapshot, book = [], rules, now }) {
   const fabriq = signal?.source === "fabriq" || signal?.source === "gmgn";
+  const discovery = signal?.source === "discovery";
   let wallets = [];
   let pools = [];
-  if (fabriq) {
+  if (fabriq || discovery) {
     const pool = signal.pool || snapshot?.poolAddress || null;
     pools = pool ? [pool] : [];
   } else {
     const matches = watchedConvergence(signal?.events || [], rules, now).filter(match => match.mint === signal?.mint);
     const match = matches[0];
-    if (!match) return { ok: false, terminal: true, filtersPassed: false, reason: "watched-wallet convergence not met" };
-    wallets = match.wallets;
-    pools = [...new Set(match.events.map(event => event.pool))];
+    if (rules.requireWalletConfluence === true && !match) {
+      return { ok: false, terminal: true, filtersPassed: false, reason: "watched-wallet convergence not met" };
+    }
+    wallets = match?.wallets || [];
+    pools = match ? [...new Set(match.events.map(event => event.pool))] : [];
+  }
+  if (rules.requireWalletConfluence === true && (fabriq || discovery)) {
+    const matches = watchedConvergence(signal?.events || [], rules, now).filter(match => match.mint === signal?.mint);
+    if (!matches[0]) return { ok: false, terminal: true, filtersPassed: false, reason: "watched-wallet convergence not met" };
+    wallets = matches[0].wallets;
   }
   const entry = evaluateEntry(snapshot, rules);
   if (!entry.pass) return { ok: false, terminal: false, filtersPassed: false, reason: entry.reasons.join("; ") || "entry filters failed" };
@@ -30,7 +38,7 @@ export function planShadowEntry({ signal, snapshot, book = [], rules, now }) {
     mint: signal.mint,
     poolAddress: (fabriq && signal.pool) || snapshot.poolAddress || signal.pool || null,
     openedAt: now,
-    source: fabriq ? "fabriq" : "wallets",
+    source: signal?.source === "gmgn" ? "gmgn" : fabriq ? "fabriq" : discovery ? "discovery" : "wallets",
     wallets: [...wallets].sort(),
     pools: [...pools].sort(),
     priceDenomination: "quote",

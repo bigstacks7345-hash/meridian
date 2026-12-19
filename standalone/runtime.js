@@ -10,8 +10,9 @@ import { config, computeDeployAmount, transactionsAreDryRun } from "../config.js
 import { log } from "../logger.js";
 import { repoPath } from "../repo-root.js";
 import { sendMessage as tgSend, isEnabled as tgEnabled } from "../telegram.js";
-import { MonitorStore, acceptExternalAlert, acceptFabriqAlert, dropUnfinishedSignals, finishSignal, isExternalSignal, recordFabriqAlerts } from "./store.js";
+import { MonitorStore, acceptDiscoveryPool, acceptExternalAlert, acceptFabriqAlert, dropUnfinishedSignals, finishSignal, isExternalSignal, recordFabriqAlerts } from "./store.js";
 import { createGmgnTrendingPoller } from "./gmgn-trending.js";
+import { createDiscoveryPoller } from "./discovery.js";
 import { createFabriqPoller, withFabriqContext } from "./fabriq.js";
 import { createSeaStateScheduler } from "./sea-state.js";
 import { createWeeklyScheduler } from "./weekly-report.js";
@@ -46,6 +47,7 @@ let stopSeaState = () => {};
 let stopWeekly = () => {};
 let stopFleet = () => {};
 let stopDashboard = async () => {};
+let stopDiscovery = () => {};
 let notifySink = null;
 let fabriqStartupPending = true;
 let shuttingDown = false;
@@ -77,7 +79,7 @@ function signalOptions() {
 
 function endSignal(signal, reason, now = Date.now()) {
   const options = { ...signalOptions() };
-  if (isExternal(signal)) {
+  if (isExternal(signal) || signal?.source === "discovery") {
     const ms = Number(config.ownerStrategy.screenCooldownMs);
     if (Number.isFinite(ms) && ms >= 0) options.cooldownSec = ms / 1000;
   }
@@ -215,6 +217,7 @@ function fabriqPursuitCount() {
 function sourceLabel(signal) {
   if (signal?.source === "gmgn") return "GMGN trending";
   if (isExternal(signal)) return "Fabriq HOT";
+  if (signal?.source === "discovery") return "Meteora discovery";
   const names = (signal?.events || []).map(event => String(event.wallet || "").slice(0, 6)).filter(Boolean);
   return `2 wallets: ${names.join(", ")}`;
 }
@@ -248,7 +251,7 @@ function onSignal(signal) {
     noteIdle();
     return;
   }
-  if (isExternal(signal)) signalQueue.push(signal);
+  if (isExternal(signal) || signal.source === "discovery") signalQueue.push(signal);
   else {
     signalQueue.unshift(signal);
     while (signalInflight.size >= globalPursuitLimit() && evictOldestFabriq()) { /* wallet signals take the slot */ }
@@ -259,12 +262,11 @@ function onSignal(signal) {
 export function drainSignals() {
   const limit = globalPursuitLimit();
   while (!shuttingDown && signalInflight.size < limit && signalQueue.length) {
-    const walletIndex = signalQueue.findIndex(signal => !isExternal(signal) && !signal.done);
-    let index = walletIndex;
-    if (index < 0) {
-      if (fabriqInflightCount() >= fabriqPursuitLimit()) break;
-      index = signalQueue.findIndex(signal => !signal.done);
+    let index = signalQueue.findIndex(signal => !signal.done && !isExternal(signal) && signal.source !== "discovery");
+    if (index < 0 && fabriqInflightCount() < fabriqPursuitLimit()) {
+      index = signalQueue.findIndex(signal => !signal.done && isExternal(signal));
     }
+    if (index < 0) index = signalQueue.findIndex(signal => !signal.done && signal.source === "discovery");
     if (index < 0) break;
     const signal = signalQueue.splice(index, 1)[0];
     if (!signal || signal.done || signalInflight.has(signal.mint)) continue;
@@ -327,6 +329,11 @@ export async function pursueSignal(signal) {
     const reason = await attemptEntry(signal);
     if (reason == null || signal.done) return;
     lastReason = reason;
+    if (signal.source === "discovery" && !/gmgn 429|credit window exhausted|gmgn request failed/.test(reason)) {
+      endSignal(signal, reason);
+      log("signal", `Discovery ${signal.mint.slice(0, 8)} ended: ${reason}`);
+      return;
+    }
     const wait = nextRetryMs(signal);
     if (wait > 0) await pursuitDeps.sleep(wait);
   }
@@ -383,7 +390,7 @@ async function attemptOwnerEntry(signal) {
   const now = Date.now();
   const cooldownMs = Number(rules.screenCooldownMs) || 0;
   const retryDue = signal.gmgnRetryAt > now ? false : signal.gmgnRetryAt > 0;
-  if (isExternal(signal) && signal.lastScreenAt && cooldownMs > 0 && now - signal.lastScreenAt < cooldownMs && !retryDue) {
+  if ((isExternal(signal) || signal.source === "discovery") && signal.lastScreenAt && cooldownMs > 0 && now - signal.lastScreenAt < cooldownMs && !retryDue) {
     return "fabriq screen cooldown";
   }
   const window = ownerSnapshotWindow(now, rules);
@@ -424,7 +431,7 @@ async function attemptOwnerEntry(signal) {
       log("entry", `market fallback failed for ${signal.mint.slice(0, 8)}: ${error.message}`);
     }
   }
-  if (isExternal(signal)) signal.lastScreenAt = now;
+  if (isExternal(signal) || signal.source === "discovery") signal.lastScreenAt = now;
   const screened = snapshot?.ok === false
     ? { pass: false, reasons: [snapshot?.reason || "market snapshot unavailable"], display: { checks: {} } }
     : evaluateEntry(snapshot, rules);
@@ -770,6 +777,46 @@ function startHeartbeat() {
   }, 60_000);
 }
 
+function onWalletSignal(signal) {
+  const mint = signal?.mint ? signal.mint.slice(0, 8) : "?";
+  if (config.ownerStrategy.requireWalletConfluence === true) {
+    onSignal(signal);
+    return;
+  }
+  log("signal", `Wallet confluence on ${mint} logged; requireWalletConfluence is false, so it does not gate an entry`);
+}
+
+export function ingestDiscoveryPools(pools, now = Date.now()) {
+  if (!store) return [];
+  const limit = Math.max(0, Number(config.ownerStrategy.poolDiscoveryMaxNew) || 0);
+  const opened = [];
+  for (const candidate of pools || []) {
+    if (opened.length >= limit) break;
+    const result = acceptDiscoveryPool(store, candidate, now);
+    if (result.action === "open") {
+      opened.push(result.signal);
+      log("discovery", `Candidate ${candidate.mint.slice(0, 8)} pool=${candidate.pool ? candidate.pool.slice(0, 8) : "n/a"}`);
+      enqueueSignal(result.signal);
+    }
+  }
+  return opened;
+}
+
+function startDiscoveryWatch() {
+  const rules = config.ownerStrategy;
+  if (rules.poolDiscoveryEnabled === false) return () => {};
+  const poller = createDiscoveryPoller({
+    rules,
+    pollSec: rules.poolDiscoveryPollSec,
+    fetchImpl: (...args) => globalThis.fetch(...args),
+    log: message => log("discovery", message),
+    onPools: pools => { ingestDiscoveryPools(pools); },
+  });
+  void poller.start();
+  log("discovery", `Watching Meteora DLMM pools every ${rules.poolDiscoveryPollSec}s (maxNew=${rules.poolDiscoveryMaxNew})`);
+  return () => poller.stop();
+}
+
 function startFabriqWatch() {
   const fabriq = config.externalSignals?.fabriq;
   if (!fabriq?.enabled) return () => {};
@@ -871,6 +918,7 @@ async function shutdown(signalName) {
   try { stopWeekly(); } catch { /* best-effort */ }
   try { stopFleet(); } catch { /* best-effort */ }
   try { await Promise.race([stopDashboard(), sleep(2000)]); } catch { /* best-effort */ }
+  try { stopDiscovery(); } catch { /* best-effort */ }
   try { stopAdmin?.(); } catch { /* best-effort */ }
   try { await monitor?.stop(); } catch { /* best-effort */ }
   // Best-effort stop notice; never let a slow Telegram call hold shutdown.
@@ -892,13 +940,14 @@ export async function startStandalone() {
     }
   }
 
-  monitor = new WalletMonitor(store, config.standalone, { onSignal, wallets: watchedWallets });
+  monitor = new WalletMonitor(store, config.standalone, { onSignal: onWalletSignal, wallets: watchedWallets });
   stopFabriq = startFabriqWatch();
   stopGmgnTrending = startGmgnTrendingWatch();
   stopSeaState = startSeaStateWatch();
   stopWeekly = startWeeklyReport();
   stopFleet = startFleetCensus();
   stopDashboard = startDashboardServer();
+  stopDiscovery = startDiscoveryWatch();
   const modeLabel = transactionsAreDryRun()
     ? (config.standalone.shadow ? "SHADOW MODE (proposals recorded, nothing submitted)" : "DRY RUN (shadow is off, but DRY_RUN=true still blocks submits)")
     : "LIVE MODE";
