@@ -1,6 +1,7 @@
 // Shadow proposals only. This module never imports a signer or an RPC client.
 
 import { canOpen, entryRange, evaluateEntry, evaluateExit, lockPoc, positionLegs, resolveQuotePnl, watchedConvergence } from "./rules.js";
+import { enabledShadowVariants, normalizeVariantId, rulesForVariant, shadowVariantLabel } from "./shape-presets.js";
 
 export function planShadowEntry({ signal, snapshot, book = [], rules, now }) {
   const fabriq = signal?.source === "fabriq" || signal?.source === "gmgn";
@@ -31,8 +32,11 @@ export function planShadowEntry({ signal, snapshot, book = [], rules, now }) {
   const sized = positionLegs(rules);
   if (!sized) return { ok: false, terminal: true, filtersPassed: true, reason: "position size is invalid" };
   const poc = lockPoc(entry.display.profile, snapshot.livePrice, rules);
+  const variant = normalizeVariantId(rules.variant);
   const proposal = {
-    id: `shadow-${signal.mint}-${now}`,
+    id: variant ? `shadow-${variant}-${signal.mint}-${now}` : `shadow-${signal.mint}-${now}`,
+    variant,
+    shadowLabel: variant ? shadowVariantLabel(variant) : null,
     status: "proposed",
     submitted: false,
     mint: signal.mint,
@@ -63,6 +67,50 @@ export function planShadowEntry({ signal, snapshot, book = [], rules, now }) {
   const gate = canOpen(book, proposal, rules, now);
   if (!gate.ok) return { ok: false, terminal: gate.terminal, filtersPassed: true, reason: gate.reason };
   return { ok: true, filtersPassed: true, proposal };
+}
+
+function bookForVariant(book, variant) {
+  return (book || []).filter(position => {
+    const id = normalizeVariantId(position?.variant);
+    return !id || id === variant;
+  });
+}
+
+export function planShadowVariants({ signal, snapshot, book = [], rules, now }) {
+  const variants = enabledShadowVariants(rules);
+  if (!variants.length) {
+    return { ok: false, terminal: true, filtersPassed: false, reason: "no shadow variants enabled", proposals: [], skipped: [] };
+  }
+  const proposals = [];
+  const skipped = [];
+  let filtersPassed = false;
+  let terminal = false;
+  let reason = "no shadow variant opened";
+  for (const variant of variants) {
+    const variantRules = rulesForVariant(rules, variant);
+    const decision = planShadowEntry({
+      signal,
+      snapshot,
+      book: bookForVariant(book, variant),
+      rules: variantRules,
+      now,
+    });
+    if (decision.filtersPassed) filtersPassed = true;
+    if (decision.ok) {
+      proposals.push(decision.proposal);
+      continue;
+    }
+    skipped.push({ variant, reason: decision.reason, terminal: decision.terminal === true });
+    reason = decision.reason;
+    if (decision.terminal) terminal = true;
+    if (decision.filtersPassed === false) {
+      return { ok: false, terminal: decision.terminal === true, filtersPassed: false, reason: decision.reason, proposals: [], skipped };
+    }
+  }
+  if (!proposals.length) {
+    return { ok: false, terminal, filtersPassed, reason, proposals, skipped };
+  }
+  return { ok: true, filtersPassed: true, proposal: proposals[0], proposals, skipped };
 }
 
 export function stepShadowPosition(position, tick, rules) {

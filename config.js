@@ -2,7 +2,7 @@ import fs from "fs";
 import path from "path";
 import { REPO_ROOT, repoPath } from "./repo-root.js";
 import { OWNER_STRATEGY } from "./strategy/defaults.js";
-import { shapePreset } from "./strategy/shape-presets.js";
+import { shapePreset, variantIsEnabled } from "./strategy/shape-presets.js";
 
 export { REPO_ROOT, repoPath };
 
@@ -191,7 +191,22 @@ function mergeOwnerStrategy(overrides) {
     merged.autoCompound.bands = preset.autoCompound?.bands || OWNER_STRATEGY.autoCompound.bands;
   }
   merged.autoCompound.execute = false;
+  merged.shadowVariants = mergeShadowVariants(source.shadowVariants);
   return merged;
+}
+
+function mergeShadowVariants(source) {
+  const defaults = OWNER_STRATEGY.shadowVariants;
+  const incoming = source && typeof source === "object" ? source : {};
+  const read = (id, alias) => {
+    const raw = incoming[id] !== undefined ? incoming[id] : (alias ? incoming[alias] : undefined);
+    if (raw === undefined) return variantIsEnabled(defaults[id]);
+    return variantIsEnabled(raw);
+  };
+  return {
+    og_flip: read("og_flip"),
+    hybrid_50_50: read("hybrid_50_50", "hybrid_5050"),
+  };
 }
 const ownerStrategy = mergeOwnerStrategy(u.ownerStrategy);
 

@@ -106,6 +106,13 @@ export function moveCostSol({ movedSol, slippageBps, txCostSol }) {
   return { slippageSol: moved * slip, txCostSol: tx, totalSol: moved * slip + tx };
 }
 
+function variantTag(position) {
+  if (position?.shadowLabel) return position.shadowLabel;
+  if (position?.variant === "hybrid_50_50" || position?.variant === "hybrid_5050") return "[SHADOW · 50/50]";
+  if (position?.variant === "og_flip") return "[SHADOW · OG FLIP]";
+  return "[SHADOW]";
+}
+
 export function paperExitSummary(position, { solPriceUsd = null } = {}) {
   const state = position?.liquidity || {};
   const opened = finite(position?.openedAt);
@@ -122,7 +129,7 @@ export function paperExitSummary(position, { solPriceUsd = null } = {}) {
   const hold = holdMs == null ? "n/a" : `${Math.round(holdMs / 60_000)}m`;
   const pair = position?.poolAddress ? String(position.poolAddress).slice(0, 8) : (position?.mint ? String(position.mint).slice(0, 8) : "?");
   return [
-    "SHADOW / paper exit",
+    `${variantTag(position)} paper exit`,
     pair,
     `hold ${hold}`,
     `reshapes ${state.reshapes || 0}`,
@@ -136,8 +143,20 @@ export function paperExitSummary(position, { solPriceUsd = null } = {}) {
   ].join(" | ");
 }
 
-export function paperDailyRollup(positions, day) {
-  const closed = (positions || []).filter(position => position?.status === "closed" && position?.paperDay === day);
+function variantRollup(positions, day, variant, label) {
+  const closed = (positions || []).filter(position => {
+    if (position?.status !== "closed" || position?.paperDay !== day) return false;
+    const id = position.variant === "hybrid_5050" ? "hybrid_50_50" : (position.variant || "og_flip");
+    return id === variant;
+  });
   const pnlSol = closed.reduce((sum, position) => sum + (finite(position.paperPnlSol) || 0), 0);
-  return `SHADOW / paper daily ${day} | exits ${closed.length} | PnL ${pnlSol.toFixed(4)} SOL`;
+  return `${label} exits ${closed.length} PnL ${pnlSol.toFixed(4)} SOL`;
+}
+
+export function paperDailyRollup(positions, day) {
+  return [
+    `SHADOW / paper daily ${day}`,
+    variantRollup(positions, day, "hybrid_50_50", "50/50"),
+    variantRollup(positions, day, "og_flip", "OG FLIP"),
+  ].join(" | ");
 }

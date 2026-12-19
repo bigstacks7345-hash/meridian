@@ -460,7 +460,7 @@ function event(kind, position, observation, now, fields) {
   return {
     type: "liquidity-sim",
     kind,
-    label: "SHADOW / paper",
+    label: position?.shadowLabel ? `${position.shadowLabel} paper` : "SHADOW / paper",
     simulated: true,
     executed: false,
     executionDisabled: true,

@@ -82,8 +82,9 @@ test("runtime pursuit records a proposal, a wallet exit, and an expiry without a
     await enqueueSignal(proposed);
     assert.equal(proposed.done, true);
     assert.match(proposed.reason, /shadow proposal/);
-    assert.equal(store.data.shadowBook.length, 1);
-    assert.equal(store.data.shadowBook[0].submitted, false);
+    assert.equal(store.data.shadowBook.length, 2);
+    assert.deepEqual(store.data.shadowBook.map(position => position.variant).sort(), ["hybrid_50_50", "og_flip"]);
+    assert.equal(store.data.shadowBook.every(position => position.submitted === false), true);
 
     sleeps.length = 0;
     exposure = async () => false;

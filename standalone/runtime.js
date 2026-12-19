@@ -28,8 +28,9 @@ import { getTrackedPositions, confirmPeak, updatePnlAndCheckExits, registerExitS
 import { recordPositionSnapshot } from "../pool-memory.js";
 import { getDeterministicCloseRule, computeBinsBelow } from "../exit-rules.js";
 import { startAdmin } from "./telegram-admin.js";
-import { planShadowEntry, stepShadowBook } from "../strategy/shadow.js";
+import { planShadowVariants, stepShadowPosition } from "../strategy/shadow.js";
 import { binIdForPrice, paperDailyRollup, paperExitSummary } from "../strategy/paper-position.js";
+import { rulesForShadowPosition, shadowVariantLabel } from "../strategy/shape-presets.js";
 import { evaluateEntry, formatScreenSummary } from "../strategy/rules.js";
 import { enrichMissingMarket } from "../strategy/pool-fallbacks.js";
 import { liquidityCloseSummary, simulateLiquidity } from "../strategy/liquidity-management.js";
@@ -437,9 +438,11 @@ async function attemptOwnerEntry(signal) {
     ? { pass: false, reasons: [snapshot?.reason || "market snapshot unavailable"], display: { checks: {} } }
     : evaluateEntry(snapshot, rules);
   log("entry", formatScreenSummary(signal.mint, screened, { gmgnCalls }));
-  const decision = planShadowEntry({ signal, snapshot, book, rules, now });
+  const decision = planShadowVariants({ signal, snapshot, book, rules, now });
   const logged = safeScreeningLog({ now, signal, snapshot, book, rules, result: decision, reason: decision.ok ? "shadow proposal recorded" : decision.reason });
-  if (decision.proposal && logged) decision.proposal.decisionId = logged.id;
+  if (logged) {
+    for (const proposal of decision.proposals || []) proposal.decisionId = logged.id;
+  }
   if (signal.done) return null;
   if (!decision.ok) {
     log("entry", `shadow skip ${signal.mint.slice(0, 8)}: ${decision.reason}`);
@@ -449,22 +452,30 @@ async function attemptOwnerEntry(signal) {
     }
     return decision.reason;
   }
-  store.data.shadowBook = [...book, decision.proposal];
+  for (const skip of decision.skipped || []) {
+    log("entry", `${shadowVariantLabel(skip.variant)} shadow skip ${signal.mint.slice(0, 8)}: ${skip.reason}`);
+  }
+  store.data.shadowBook = [...book, ...decision.proposals];
   store.data.attempts[signal.mint] = {
     at: now,
     mint: signal.mint,
-    pool: decision.proposal.poolAddress,
-    wallets: decision.proposal.wallets,
+    pool: decision.proposals[0].poolAddress,
+    wallets: decision.proposals[0].wallets,
     status: "proposed",
     failures: 0,
-    position: decision.proposal.id,
+    position: decision.proposals[0].id,
+    positions: decision.proposals.map(proposal => proposal.id),
+    variants: decision.proposals.map(proposal => proposal.variant),
     txs: [],
     shadow: true,
   };
   store.save();
   endSignal(signal, "shadow proposal recorded");
-  log("entry", `[SHADOW] Would open ${decision.proposal.totalSol} SOL (${decision.proposal.legs.map(leg => `${leg.strategy} ${leg.amountSol}`).join(" + ")}) on ${signal.mint.slice(0, 8)}; nothing submitted`);
-  notifyAbout(signal, `🕯️ Shadow proposal (${sourceLabel(signal)}): ${decision.proposal.totalSol} SOL split ${decision.proposal.legs.map(leg => `${leg.amountSol} ${leg.strategy}`).join(" + ")} on ${signal.mint.slice(0, 8)}. Not submitted.`);
+  for (const proposal of decision.proposals) {
+    const tag = proposal.shadowLabel || shadowVariantLabel(proposal.variant);
+    log("entry", `${tag} Would open ${proposal.totalSol} SOL (${proposal.legs.map(leg => `${leg.strategy} ${leg.amountSol}`).join(" + ")}) on ${signal.mint.slice(0, 8)}; nothing submitted`);
+    notifyAbout(signal, `${tag} Shadow proposal (${sourceLabel(signal)}): ${proposal.totalSol} SOL split ${proposal.legs.map(leg => `${leg.amountSol} ${leg.strategy}`).join(" + ")} on ${signal.mint.slice(0, 8)}. Not submitted.`);
+  }
   return null;
 }
 
@@ -506,7 +517,7 @@ function noteShadowLiquidity(livePositions) {
       upperPrice: live.upper_price ?? null,
       binStep: live.bin_step ?? null,
       solPriceUsd: live.sol_price_usd ?? null,
-    }, config.ownerStrategy, now);
+    }, rulesForShadowPosition(position, config.ownerStrategy), now);
     if (simulated.events.length) changed = true;
     for (const event of simulated.events) {
       try { recordLiquidity(event, now); } catch (error) { log("decision", `liquidity log failed: ${error.message}`); }
@@ -529,7 +540,14 @@ function safeExitLog(input) {
 export function reviewShadowBook(book, tick) {
   const now = tick?.at ?? Date.now();
   const managed = applyShadowLiquidity(book, tick, now);
-  const stepped = stepShadowBook(managed, tick, config.ownerStrategy);
+  const exits = [];
+  const next = managed.map(position => {
+    if (tick.mint && position.mint !== tick.mint) return position;
+    const stepped = stepShadowPosition(position, tick, rulesForShadowPosition(position, config.ownerStrategy));
+    if (stepped.exit?.action) exits.push({ id: position.id, ...stepped.exit });
+    return stepped.position;
+  });
+  const stepped = { book: next, exits };
   for (const exit of stepped.exits) {
     const position = stepped.book.find(item => item.id === exit.id);
     safeExitLog({ now, position, reason: exit.reason, pnlPct: position?.pnlPct, exitPrice: tick?.quotePrice });
@@ -542,7 +560,7 @@ function applyShadowLiquidity(book, observation, now) {
   return (book || []).map(position => {
     if (position?.status !== "proposed") return position;
     if (observation?.activeBin == null && observation?.unclaimedFeesUsd == null) return position;
-    const simulated = simulateLiquidity(position, observation, config.ownerStrategy, now);
+    const simulated = simulateLiquidity(position, observation, rulesForShadowPosition(position, config.ownerStrategy), now);
     for (const event of simulated.events) {
       try { recordLiquidity(event, now); } catch (error) { log("decision", `liquidity log failed: ${error.message}`); }
     }
@@ -684,18 +702,24 @@ export async function markShadowPaperBook(now = Date.now()) {
   const book = Array.isArray(store?.data?.shadowBook) ? store.data.shadowBook : [];
   if (!book.some(position => position.status === "proposed")) return book;
   const next = [];
+  const poolReads = new Map();
   for (const position of book) {
     if (position.status !== "proposed" || !position.poolAddress || !position.range) {
       next.push(position);
       continue;
     }
-    let pool;
-    try { pool = await poolDetail(position.poolAddress, "5m"); }
-    catch (error) {
-      log("paper", `SHADOW / paper mark skipped ${position.mint?.slice(0, 8)}: ${error.message}`);
+    const tag = position.shadowLabel || shadowVariantLabel(position.variant);
+    if (!poolReads.has(position.poolAddress)) {
+      try { poolReads.set(position.poolAddress, { pool: await poolDetail(position.poolAddress, "5m") }); }
+      catch (error) { poolReads.set(position.poolAddress, { error }); }
+    }
+    const cached = poolReads.get(position.poolAddress);
+    if (cached.error) {
+      log("paper", `${tag} paper mark skipped ${position.mint?.slice(0, 8)}: ${cached.error.message}`);
       next.push(position);
       continue;
     }
+    const pool = cached.pool;
     const price = Number(pool.pool_price);
     const binStep = Number(position.binStep ?? pool.pool_config?.bin_step ?? pool.dlmm_params?.bin_step);
     const activeBin = Number.isFinite(Number(pool.active_bin)) ? Number(pool.active_bin) : binIdForPrice(price, binStep);

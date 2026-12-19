@@ -130,7 +130,8 @@ test("exits are stop, hard target, one-point trail, or a completed 5m close belo
   assert.equal(stepShadowPosition(hold, { ...quote, pnlPct: 1.85 }, rules).exit, null);
   assert.equal(evaluateExit({ ...hold, peakPnlPct: 2, pocValid: false }, { ...quote, pnlPct: 1 }, rules).rule, "trail");
   assert.equal(evaluateExit({ ...hold, peakPnlPct: 2, pocValid: false }, { ...quote, pnlPct: 1.01 }, rules).action, null);
-  assert.equal(evaluateExit({ ...hold, peakPnlPct: 4, pocValid: false }, { ...quote, pnlPct: 5 }, rules).rule, "hard-take-profit");
+  assert.equal(evaluateExit({ ...hold, peakPnlPct: 4, pocValid: false }, { ...quote, pnlPct: 5 }, rules).action, null);
+  assert.equal(evaluateExit({ ...hold, peakPnlPct: 4, pocValid: false }, { ...quote, pnlPct: 10 }, rules).rule, "hard-take-profit");
   assert.equal(evaluateExit({ ...hold, peakPnlPct: 0, pocValid: false }, { ...quote, pnlPct: -17 }, rules).rule, "stop");
   assert.equal(evaluateExit(hold, { ...quote, pnlPct: 0.2 }, rules).action, null);
   assert.equal(evaluateExit(hold, { ...quote, pnlPct: 0.2, completed5mClose: 9.9 }, rules).rule, "poc");

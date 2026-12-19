@@ -87,7 +87,11 @@ export const OWNER_STRATEGY = {
   pocMethod: "tradingview-vpvr",
   trailActivatePct: 1.85,
   trailDistancePct: 1,
-  hardTakeProfitPct: 5,
+  hardTakeProfitPct: 10,
+  shadowVariants: {
+    og_flip: true,
+    hybrid_50_50: true,
+  },
   priceDenomination: "quote",
   quoteSymbol: "SOL",
   quoteMint: "So11111111111111111111111111111111111111112",
