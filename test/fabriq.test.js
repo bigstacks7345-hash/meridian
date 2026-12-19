@@ -182,17 +182,18 @@ test("a Fabriq alert screens on its own, refreshes in place, and then respects c
     releases[0](passingSnapshot(mint));
     await signalPursuitSettled();
     assert.equal(signal.reason, "shadow proposal recorded");
-    assert.equal(store.data.shadowBook.length, 1);
-    assert.equal(store.data.shadowBook[0].submitted, false);
-    assert.equal(store.data.shadowBook[0].poolAddress, pool);
-    assert.equal(store.data.shadowBook[0].source, "fabriq");
+    assert.equal(store.data.shadowBook.length, 2);
+    assert.deepEqual(store.data.shadowBook.map(position => position.variant).sort(), ["hybrid_50_50", "og_flip"]);
+    assert.equal(store.data.shadowBook.every(position => position.submitted === false), true);
+    assert.equal(store.data.shadowBook.every(position => position.poolAddress === pool), true);
+    assert.equal(store.data.shadowBook.every(position => position.source === "fabriq"), true);
     assert.ok(notices.some(text => text.includes("Signal: Fabriq HOT")));
     assert.ok(notices.some(text => text.includes("Shadow proposal (Fabriq HOT)")));
     const third = alertFrom("fabriqalert/40763", now + 2_000);
     assert.equal(ingestFabriqAlerts([third], now + 2_000, { startup: false }).length, 1);
     assert.equal(signal.done, true);
     assert.equal(signal.reason, "shadow proposal recorded");
-    assert.equal(store.data.shadowBook.length, 1);
+    assert.equal(store.data.shadowBook.length, 2);
     assert.equal(snapshots, 1);
   } finally {
     for (const release of releases) release(passingSnapshot(mint));

@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import { REPO_ROOT, repoPath } from "./repo-root.js";
 import { OWNER_STRATEGY } from "./strategy/defaults.js";
+import { shapePreset, variantIsEnabled } from "./strategy/shape-presets.js";
 
 export { REPO_ROOT, repoPath };
 
@@ -167,27 +168,45 @@ if (u.telegramChatId) process.env.TELEGRAM_CHAT_ID ||= String(u.telegramChatId);
 
 function mergeOwnerStrategy(overrides) {
   const source = overrides && typeof overrides === "object" ? overrides : {};
-  const merged = { ...OWNER_STRATEGY, ...source };
+  const preset = shapePreset(source.shapePreset || OWNER_STRATEGY.shapePreset);
+  const merged = { ...OWNER_STRATEGY, ...source, ...preset };
   if (!Array.isArray(source.wallets) || source.wallets.length === 0) merged.wallets = OWNER_STRATEGY.wallets;
-  for (const key of ["crashGuard", "poolDepth", "autoCompound", "reshapeLiquidity"]) {
+  for (const key of ["crashGuard", "poolDepth", "autoCompound", "reshapeLiquidity", "rebalanceLiquidity"]) {
     const override = source[key];
-    merged[key] = { ...OWNER_STRATEGY[key], ...(override && typeof override === "object" ? override : {}) };
-    merged[key].execute = false;
+    merged[key] = { ...OWNER_STRATEGY[key], ...(preset[key] || {}), ...(override && typeof override === "object" ? override : {}) };
+    if (key !== "crashGuard" && key !== "poolDepth") merged[key].execute = false;
   }
   const compoundOverride = source.autoCompound && typeof source.autoCompound === "object" ? source.autoCompound : {};
   merged.autoCompound.curveProfitTake = {
     ...OWNER_STRATEGY.autoCompound.curveProfitTake,
+    ...(preset.autoCompound?.curveProfitTake || {}),
     ...(compoundOverride.curveProfitTake && typeof compoundOverride.curveProfitTake === "object" ? compoundOverride.curveProfitTake : {}),
   };
   merged.autoCompound.fallbackBand = {
     ...OWNER_STRATEGY.autoCompound.fallbackBand,
+    ...(preset.autoCompound?.fallbackBand || {}),
     ...(compoundOverride.fallbackBand && typeof compoundOverride.fallbackBand === "object" ? compoundOverride.fallbackBand : {}),
   };
   if (!Array.isArray(compoundOverride.bands) || compoundOverride.bands.length === 0) {
-    merged.autoCompound.bands = OWNER_STRATEGY.autoCompound.bands;
+    merged.autoCompound.bands = preset.autoCompound?.bands || OWNER_STRATEGY.autoCompound.bands;
   }
   merged.autoCompound.execute = false;
+  merged.shadowVariants = mergeShadowVariants(source.shadowVariants);
   return merged;
+}
+
+function mergeShadowVariants(source) {
+  const defaults = OWNER_STRATEGY.shadowVariants;
+  const incoming = source && typeof source === "object" ? source : {};
+  const read = (id, alias) => {
+    const raw = incoming[id] !== undefined ? incoming[id] : (alias ? incoming[alias] : undefined);
+    if (raw === undefined) return variantIsEnabled(defaults[id]);
+    return variantIsEnabled(raw);
+  };
+  return {
+    og_flip: read("og_flip"),
+    hybrid_50_50: read("hybrid_50_50", "hybrid_5050"),
+  };
 }
 const ownerStrategy = mergeOwnerStrategy(u.ownerStrategy);
 

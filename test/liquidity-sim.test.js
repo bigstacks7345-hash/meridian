@@ -2,12 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { OWNER_STRATEGY } from "../strategy/defaults.js";
+import { applyShapePreset } from "../strategy/shape-presets.js";
 import { liquidityCloseSummary, simulateLiquidity } from "../strategy/liquidity-management.js";
 
+const hybrid = applyShapePreset(OWNER_STRATEGY, "hybrid_5050");
 const rules = {
-  ...OWNER_STRATEGY,
-  autoCompound: { ...OWNER_STRATEGY.autoCompound, execute: true },
-  reshapeLiquidity: { ...OWNER_STRATEGY.reshapeLiquidity, execute: true },
+  ...hybrid,
+  autoCompound: { ...hybrid.autoCompound, execute: true },
+  reshapeLiquidity: { ...hybrid.reshapeLiquidity, execute: true },
 };
 
 function position(extra = {}) {

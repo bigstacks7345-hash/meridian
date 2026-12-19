@@ -79,6 +79,31 @@ export function isExternalSignal(signal) {
 
 // An external alert is its own signal. An active pursuit is refreshed in place.
 // A finished signal stays finished until its cooldown ends.
+// A discovered pool is its own signal. It does not need a watched wallet.
+// The Meteora poll that calls this is off by default while GMGN trending is on.
+export function acceptDiscoveryPool(store, candidate, now = Date.now()) {
+  if (!candidate?.mint) return { action: "ignore", signal: null };
+  if (!store.data.signals) store.data.signals = {};
+  const existing = store.data.signals[candidate.mint];
+  if (existing && !existing.done) return { action: "refresh", signal: existing };
+  if (existing?.done && now < (existing.cooldownUntil || 0)) return { action: "cooldown", signal: existing };
+  const signal = {
+    mint: candidate.mint,
+    source: "discovery",
+    pool: candidate.pool || null,
+    createdAt: now,
+    deadline: null,
+    lastAlertAt: now,
+    nextCheck: now,
+    discovery: candidate,
+    events: [],
+    done: false,
+  };
+  store.data.signals[candidate.mint] = signal;
+  store.save();
+  return { action: "open", signal };
+}
+
 export function acceptExternalAlert(store, alert, now = Date.now()) {
   if (!alert?.mint || !EXTERNAL_SOURCES.includes(alert.source)) return { action: "ignore", signal: null };
   if (!store.data.signals) store.data.signals = {};

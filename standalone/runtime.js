@@ -10,8 +10,9 @@ import { config, computeDeployAmount, transactionsAreDryRun } from "../config.js
 import { log } from "../logger.js";
 import { repoPath } from "../repo-root.js";
 import { sendMessage as tgSend, isEnabled as tgEnabled } from "../telegram.js";
-import { MonitorStore, acceptExternalAlert, acceptFabriqAlert, dropUnfinishedSignals, finishSignal, isExternalSignal, recordFabriqAlerts } from "./store.js";
+import { MonitorStore, acceptDiscoveryPool, acceptExternalAlert, acceptFabriqAlert, dropUnfinishedSignals, finishSignal, isExternalSignal, recordFabriqAlerts } from "./store.js";
 import { createGmgnTrendingPoller } from "./gmgn-trending.js";
+import { createDiscoveryPoller } from "./discovery.js";
 import { createFabriqPoller, withFabriqContext } from "./fabriq.js";
 import { createSeaStateScheduler } from "./sea-state.js";
 import { createWeeklyScheduler } from "./weekly-report.js";
@@ -27,7 +28,9 @@ import { getTrackedPositions, confirmPeak, updatePnlAndCheckExits, registerExitS
 import { recordPositionSnapshot } from "../pool-memory.js";
 import { getDeterministicCloseRule, computeBinsBelow } from "../exit-rules.js";
 import { startAdmin } from "./telegram-admin.js";
-import { planShadowEntry, stepShadowBook } from "../strategy/shadow.js";
+import { planShadowVariants, stepShadowPosition } from "../strategy/shadow.js";
+import { binIdForPrice, paperDailyRollup, paperExitSummary } from "../strategy/paper-position.js";
+import { rulesForShadowPosition, shadowVariantLabel } from "../strategy/shape-presets.js";
 import { evaluateEntry, formatScreenSummary } from "../strategy/rules.js";
 import { enrichMissingMarket } from "../strategy/pool-fallbacks.js";
 import { liquidityCloseSummary, simulateLiquidity } from "../strategy/liquidity-management.js";
@@ -46,6 +49,7 @@ let stopSeaState = () => {};
 let stopWeekly = () => {};
 let stopFleet = () => {};
 let stopDashboard = async () => {};
+let stopDiscovery = () => {};
 let notifySink = null;
 let fabriqStartupPending = true;
 let shuttingDown = false;
@@ -77,7 +81,7 @@ function signalOptions() {
 
 function endSignal(signal, reason, now = Date.now()) {
   const options = { ...signalOptions() };
-  if (isExternal(signal)) {
+  if (isExternal(signal) || signal?.source === "discovery") {
     const ms = Number(config.ownerStrategy.screenCooldownMs);
     if (Number.isFinite(ms) && ms >= 0) options.cooldownSec = ms / 1000;
   }
@@ -215,6 +219,7 @@ function fabriqPursuitCount() {
 function sourceLabel(signal) {
   if (signal?.source === "gmgn") return "GMGN trending";
   if (isExternal(signal)) return "Fabriq HOT";
+  if (signal?.source === "discovery") return "Meteora discovery";
   const names = (signal?.events || []).map(event => String(event.wallet || "").slice(0, 6)).filter(Boolean);
   return `2 wallets: ${names.join(", ")}`;
 }
@@ -248,7 +253,7 @@ function onSignal(signal) {
     noteIdle();
     return;
   }
-  if (isExternal(signal)) signalQueue.push(signal);
+  if (isExternal(signal) || signal.source === "discovery") signalQueue.push(signal);
   else {
     signalQueue.unshift(signal);
     while (signalInflight.size >= globalPursuitLimit() && evictOldestFabriq()) { /* wallet signals take the slot */ }
@@ -259,12 +264,11 @@ function onSignal(signal) {
 export function drainSignals() {
   const limit = globalPursuitLimit();
   while (!shuttingDown && signalInflight.size < limit && signalQueue.length) {
-    const walletIndex = signalQueue.findIndex(signal => !isExternal(signal) && !signal.done);
-    let index = walletIndex;
-    if (index < 0) {
-      if (fabriqInflightCount() >= fabriqPursuitLimit()) break;
-      index = signalQueue.findIndex(signal => !signal.done);
+    let index = signalQueue.findIndex(signal => !signal.done && !isExternal(signal) && signal.source !== "discovery");
+    if (index < 0 && fabriqInflightCount() < fabriqPursuitLimit()) {
+      index = signalQueue.findIndex(signal => !signal.done && isExternal(signal));
     }
+    if (index < 0) index = signalQueue.findIndex(signal => !signal.done && signal.source === "discovery");
     if (index < 0) break;
     const signal = signalQueue.splice(index, 1)[0];
     if (!signal || signal.done || signalInflight.has(signal.mint)) continue;
@@ -327,6 +331,11 @@ export async function pursueSignal(signal) {
     const reason = await attemptEntry(signal);
     if (reason == null || signal.done) return;
     lastReason = reason;
+    if (signal.source === "discovery" && !/gmgn 429|credit window exhausted|gmgn request failed/.test(reason)) {
+      endSignal(signal, reason);
+      log("signal", `Discovery ${signal.mint.slice(0, 8)} ended: ${reason}`);
+      return;
+    }
     const wait = nextRetryMs(signal);
     if (wait > 0) await pursuitDeps.sleep(wait);
   }
@@ -383,7 +392,7 @@ async function attemptOwnerEntry(signal) {
   const now = Date.now();
   const cooldownMs = Number(rules.screenCooldownMs) || 0;
   const retryDue = signal.gmgnRetryAt > now ? false : signal.gmgnRetryAt > 0;
-  if (isExternal(signal) && signal.lastScreenAt && cooldownMs > 0 && now - signal.lastScreenAt < cooldownMs && !retryDue) {
+  if ((isExternal(signal) || signal.source === "discovery") && signal.lastScreenAt && cooldownMs > 0 && now - signal.lastScreenAt < cooldownMs && !retryDue) {
     return "fabriq screen cooldown";
   }
   const window = ownerSnapshotWindow(now, rules);
@@ -424,14 +433,16 @@ async function attemptOwnerEntry(signal) {
       log("entry", `market fallback failed for ${signal.mint.slice(0, 8)}: ${error.message}`);
     }
   }
-  if (isExternal(signal)) signal.lastScreenAt = now;
+  if (isExternal(signal) || signal.source === "discovery") signal.lastScreenAt = now;
   const screened = snapshot?.ok === false
     ? { pass: false, reasons: [snapshot?.reason || "market snapshot unavailable"], display: { checks: {} } }
     : evaluateEntry(snapshot, rules);
   log("entry", formatScreenSummary(signal.mint, screened, { gmgnCalls }));
-  const decision = planShadowEntry({ signal, snapshot, book, rules, now });
+  const decision = planShadowVariants({ signal, snapshot, book, rules, now });
   const logged = safeScreeningLog({ now, signal, snapshot, book, rules, result: decision, reason: decision.ok ? "shadow proposal recorded" : decision.reason });
-  if (decision.proposal && logged) decision.proposal.decisionId = logged.id;
+  if (logged) {
+    for (const proposal of decision.proposals || []) proposal.decisionId = logged.id;
+  }
   if (signal.done) return null;
   if (!decision.ok) {
     log("entry", `shadow skip ${signal.mint.slice(0, 8)}: ${decision.reason}`);
@@ -441,22 +452,30 @@ async function attemptOwnerEntry(signal) {
     }
     return decision.reason;
   }
-  store.data.shadowBook = [...book, decision.proposal];
+  for (const skip of decision.skipped || []) {
+    log("entry", `${shadowVariantLabel(skip.variant)} shadow skip ${signal.mint.slice(0, 8)}: ${skip.reason}`);
+  }
+  store.data.shadowBook = [...book, ...decision.proposals];
   store.data.attempts[signal.mint] = {
     at: now,
     mint: signal.mint,
-    pool: decision.proposal.poolAddress,
-    wallets: decision.proposal.wallets,
+    pool: decision.proposals[0].poolAddress,
+    wallets: decision.proposals[0].wallets,
     status: "proposed",
     failures: 0,
-    position: decision.proposal.id,
+    position: decision.proposals[0].id,
+    positions: decision.proposals.map(proposal => proposal.id),
+    variants: decision.proposals.map(proposal => proposal.variant),
     txs: [],
     shadow: true,
   };
   store.save();
   endSignal(signal, "shadow proposal recorded");
-  log("entry", `[SHADOW] Would open ${decision.proposal.totalSol} SOL (${decision.proposal.legs.map(leg => `${leg.strategy} ${leg.amountSol}`).join(" + ")}) on ${signal.mint.slice(0, 8)}; nothing submitted`);
-  notifyAbout(signal, `🕯️ Shadow proposal (${sourceLabel(signal)}): ${decision.proposal.totalSol} SOL split ${decision.proposal.legs.map(leg => `${leg.amountSol} ${leg.strategy}`).join(" + ")} on ${signal.mint.slice(0, 8)}. Not submitted.`);
+  for (const proposal of decision.proposals) {
+    const tag = proposal.shadowLabel || shadowVariantLabel(proposal.variant);
+    log("entry", `${tag} Would open ${proposal.totalSol} SOL (${proposal.legs.map(leg => `${leg.strategy} ${leg.amountSol}`).join(" + ")}) on ${signal.mint.slice(0, 8)}; nothing submitted`);
+    notifyAbout(signal, `${tag} Shadow proposal (${sourceLabel(signal)}): ${proposal.totalSol} SOL split ${proposal.legs.map(leg => `${leg.amountSol} ${leg.strategy}`).join(" + ")} on ${signal.mint.slice(0, 8)}. Not submitted.`);
+  }
   return null;
 }
 
@@ -498,7 +517,7 @@ function noteShadowLiquidity(livePositions) {
       upperPrice: live.upper_price ?? null,
       binStep: live.bin_step ?? null,
       solPriceUsd: live.sol_price_usd ?? null,
-    }, config.ownerStrategy, now);
+    }, rulesForShadowPosition(position, config.ownerStrategy), now);
     if (simulated.events.length) changed = true;
     for (const event of simulated.events) {
       try { recordLiquidity(event, now); } catch (error) { log("decision", `liquidity log failed: ${error.message}`); }
@@ -521,7 +540,14 @@ function safeExitLog(input) {
 export function reviewShadowBook(book, tick) {
   const now = tick?.at ?? Date.now();
   const managed = applyShadowLiquidity(book, tick, now);
-  const stepped = stepShadowBook(managed, tick, config.ownerStrategy);
+  const exits = [];
+  const next = managed.map(position => {
+    if (tick.mint && position.mint !== tick.mint) return position;
+    const stepped = stepShadowPosition(position, tick, rulesForShadowPosition(position, config.ownerStrategy));
+    if (stepped.exit?.action) exits.push({ id: position.id, ...stepped.exit });
+    return stepped.position;
+  });
+  const stepped = { book: next, exits };
   for (const exit of stepped.exits) {
     const position = stepped.book.find(item => item.id === exit.id);
     safeExitLog({ now, position, reason: exit.reason, pnlPct: position?.pnlPct, exitPrice: tick?.quotePrice });
@@ -534,7 +560,7 @@ function applyShadowLiquidity(book, observation, now) {
   return (book || []).map(position => {
     if (position?.status !== "proposed") return position;
     if (observation?.activeBin == null && observation?.unclaimedFeesUsd == null) return position;
-    const simulated = simulateLiquidity(position, observation, config.ownerStrategy, now);
+    const simulated = simulateLiquidity(position, observation, rulesForShadowPosition(position, config.ownerStrategy), now);
     for (const event of simulated.events) {
       try { recordLiquidity(event, now); } catch (error) { log("decision", `liquidity log failed: ${error.message}`); }
     }
@@ -672,10 +698,73 @@ async function finalRecheck(signal, screened) {
 
 // One management pass: trailing/rule exits and fee claims. Never triggers
 // screening — an empty portfolio just waits for the next convergence signal.
+export async function markShadowPaperBook(now = Date.now()) {
+  const book = Array.isArray(store?.data?.shadowBook) ? store.data.shadowBook : [];
+  if (!book.some(position => position.status === "proposed")) return book;
+  const next = [];
+  const poolReads = new Map();
+  for (const position of book) {
+    if (position.status !== "proposed" || !position.poolAddress || !position.range) {
+      next.push(position);
+      continue;
+    }
+    const tag = position.shadowLabel || shadowVariantLabel(position.variant);
+    if (!poolReads.has(position.poolAddress)) {
+      try { poolReads.set(position.poolAddress, { pool: await poolDetail(position.poolAddress, "5m") }); }
+      catch (error) { poolReads.set(position.poolAddress, { error }); }
+    }
+    const cached = poolReads.get(position.poolAddress);
+    if (cached.error) {
+      log("paper", `${tag} paper mark skipped ${position.mint?.slice(0, 8)}: ${cached.error.message}`);
+      next.push(position);
+      continue;
+    }
+    const pool = cached.pool;
+    const price = Number(pool.pool_price);
+    const binStep = Number(position.binStep ?? pool.pool_config?.bin_step ?? pool.dlmm_params?.bin_step);
+    const activeBin = Number.isFinite(Number(pool.active_bin)) ? Number(pool.active_bin) : binIdForPrice(price, binStep);
+    const lowerBin = binIdForPrice(position.range.lower, binStep);
+    const upperBin = binIdForPrice(position.range.upper, binStep);
+    const feePct = Number(pool.base_fee_percentage ?? pool.fee_pct);
+    const tick = {
+      at: now,
+      mint: position.mint,
+      activeBin,
+      lowerBin: position.lowerBin ?? lowerBin,
+      upperBin: position.upperBin ?? upperBin,
+      binStep,
+      price,
+      quotePrice: price,
+      priceDenomination: "quote",
+      pnlDenomination: "quote",
+      volumeUsd: Number(pool.volume),
+      poolVolume5mUsd: Number(pool.volume),
+      poolTvlUsd: Number(pool.tvl),
+      liquidityUsd: Number(pool.tvl),
+      feeRate: Number.isFinite(feePct) ? feePct / 100 : null,
+      solPriceUsd: Number(pool.token_y?.price) || null,
+    };
+    const reviewed = reviewShadowBook([position], tick);
+    const updated = reviewed.book[0];
+    if (reviewed.exits.length) {
+      const summary = paperExitSummary(updated, { solPriceUsd: tick.solPriceUsd });
+      updated.paperPnlSol = updated.liquidity?.paperValueSol == null ? null : updated.liquidity.paperValueSol + (updated.liquidity.feesEarnedSol || 0) - (updated.liquidity.estimatedCostSol || 0) - (updated.liquidity.slippageSol || 0) - (updated.totalSol || 0.5);
+      updated.paperDay = new Date(now).toISOString().slice(0, 10);
+      log("paper", summary);
+      void notify(summary);
+    }
+    next.push(updated);
+  }
+  store.data.shadowBook = next;
+  store.save();
+  return next;
+}
+
 export async function manageOnce() {
   if (manageBusy || shuttingDown) return null;
   manageBusy = true;
   try {
+    await markShadowPaperBook();
     const live = await getMyPositions({ force: true }).catch(() => null);
     if (!live || live.error || !Array.isArray(live.positions)) {
       log("manage_warn", "Position read unavailable — holding this cycle");
@@ -767,7 +856,55 @@ function startHeartbeat() {
     log("heartbeat", `mode=${mode} | monitor tx=${stats.transactions ?? 0} entries=${stats.entries ?? 0} lag=${lag} pending=${pending} errors=${stats.errors ?? 0} | signals active=${active} pursuing=${activePursuits} queued=${signalQueue.length}`);
     store.prune();
     store.save();
+    const day = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    if (store.data.paperRollupDay !== day) {
+      const line = paperDailyRollup(store.data.shadowBook || [], day);
+      store.data.paperRollupDay = day;
+      store.save();
+      log("paper", line);
+      void notify(line);
+    }
   }, 60_000);
+}
+
+function onWalletSignal(signal) {
+  const mint = signal?.mint ? signal.mint.slice(0, 8) : "?";
+  if (config.ownerStrategy.requireWalletConfluence === true) {
+    onSignal(signal);
+    return;
+  }
+  log("signal", `Wallet confluence on ${mint} logged; requireWalletConfluence is false, so it does not gate an entry`);
+}
+
+export function ingestDiscoveryPools(pools, now = Date.now()) {
+  if (!store) return [];
+  const limit = Math.max(0, Number(config.ownerStrategy.poolDiscoveryMaxNew) || 0);
+  const opened = [];
+  for (const candidate of pools || []) {
+    if (opened.length >= limit) break;
+    const result = acceptDiscoveryPool(store, candidate, now);
+    if (result.action === "open") {
+      opened.push(result.signal);
+      log("discovery", `Candidate ${candidate.mint.slice(0, 8)} pool=${candidate.pool ? candidate.pool.slice(0, 8) : "n/a"}`);
+      enqueueSignal(result.signal);
+    }
+  }
+  return opened;
+}
+
+function startDiscoveryWatch() {
+  const rules = config.ownerStrategy;
+  if (rules.poolDiscoveryEnabled === false) return () => {};
+  const poller = createDiscoveryPoller({
+    rules,
+    pollSec: rules.poolDiscoveryPollSec,
+    fetchImpl: (...args) => globalThis.fetch(...args),
+    log: message => log("discovery", message),
+    onPools: pools => ingestDiscoveryPools(pools),
+  });
+  void poller.start();
+  log("discovery", `Watching Meteora DLMM pools every ${rules.poolDiscoveryPollSec}s (maxNew=${rules.poolDiscoveryMaxNew})`);
+  return () => poller.stop();
 }
 
 function startFabriqWatch() {
@@ -871,6 +1008,7 @@ async function shutdown(signalName) {
   try { stopWeekly(); } catch { /* best-effort */ }
   try { stopFleet(); } catch { /* best-effort */ }
   try { await Promise.race([stopDashboard(), sleep(2000)]); } catch { /* best-effort */ }
+  try { stopDiscovery(); } catch { /* best-effort */ }
   try { stopAdmin?.(); } catch { /* best-effort */ }
   try { await monitor?.stop(); } catch { /* best-effort */ }
   // Best-effort stop notice; never let a slow Telegram call hold shutdown.
@@ -892,13 +1030,14 @@ export async function startStandalone() {
     }
   }
 
-  monitor = new WalletMonitor(store, config.standalone, { onSignal, wallets: watchedWallets });
+  monitor = new WalletMonitor(store, config.standalone, { onSignal: onWalletSignal, wallets: watchedWallets });
   stopFabriq = startFabriqWatch();
   stopGmgnTrending = startGmgnTrendingWatch();
   stopSeaState = startSeaStateWatch();
   stopWeekly = startWeeklyReport();
   stopFleet = startFleetCensus();
   stopDashboard = startDashboardServer();
+  stopDiscovery = startDiscoveryWatch();
   const modeLabel = transactionsAreDryRun()
     ? (config.standalone.shadow ? "SHADOW MODE (proposals recorded, nothing submitted)" : "DRY RUN (shadow is off, but DRY_RUN=true still blocks submits)")
     : "LIVE MODE";
@@ -914,6 +1053,7 @@ export async function startStandalone() {
   timers.manage = setInterval(() => { void manageOnce(); }, Math.max(1, config.schedule.managementIntervalMin) * 60_000);
   startPnlPoller();
   startHeartbeat();
+  timers.paper = setInterval(() => { void markShadowPaperBook().catch(error => log("paper", `SHADOW / paper mark failed: ${error.message}`)); }, 30_000);
   void manageOnce();
   stopAdmin = startAdmin({
     monitor,

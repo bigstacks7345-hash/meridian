@@ -74,26 +74,29 @@ test("every entry filter fails closed on its own and together they can pass", ()
   assert.equal(evaluateEntry({ ok: false, reason: "candle provider is not configured" }, rules).pass, false);
 });
 
-test("range clamps 40% below Supertrend into 65–73% below entry", () => {
-  const inside = entryRange(100, 50, 100, rules);
-  assert.equal(inside.ok, true);
-  assert.equal(inside.upper, 100);
-  assert.equal(inside.rawLower, 30);
-  assert.equal(inside.lower, 30);
-  const tooShallow = entryRange(100, 80, 100, rules);
+test("og flip targets 70% below entry and still clamps to 65–73%", () => {
+  const targeted = entryRange(100, 50, 100, rules);
+  assert.equal(targeted.ok, true);
+  assert.equal(targeted.upper, 100);
+  assert.ok(Math.abs(targeted.rawLower - 30) < 1e-9);
+  assert.ok(Math.abs(targeted.lower - 30) < 1e-9);
+  const hybrid = { ...rules, rangeTargetBelowEntry: null };
+  const tooShallow = entryRange(100, 80, 100, hybrid);
   assert.equal(tooShallow.lower, 35);
-  const tooDeep = entryRange(100, 40, 100, rules);
+  const tooDeep = entryRange(100, 40, 100, hybrid);
   assert.equal(tooDeep.lower, 27);
   assert.equal(tooShallow.binsAbove, 0);
   assert.ok(tooDeep.binsBelow >= 35);
 });
 
-test("size is 0.25 spot plus 0.25 bid/ask, with two positions and a three minute gap", () => {
+test("og flip opens 0.20 spot plus 0.30 bid/ask, with two positions and a three minute gap", () => {
   const sized = positionLegs(rules);
   assert.deepEqual(sized.legs, [
-    { strategy: "spot", amountSol: 0.25, amountToken: 0 },
-    { strategy: "bid_ask", amountSol: 0.25, amountToken: 0 },
+    { strategy: "spot", amountSol: 0.2, amountToken: 0 },
+    { strategy: "bid_ask", amountSol: 0.3, amountToken: 0 },
   ]);
+  const hybrid = positionLegs({ ...rules, spotFraction: 0.5, bidAskFraction: 0.5 });
+  assert.equal(hybrid.legs[0].amountSol, 0.25);
   const snapshot = passingSnapshot(mint);
   const signal = { mint, events: events([{ wallet: wallets[0] }, { wallet: wallets[1] }]) };
   const first = planShadowEntry({ signal, snapshot, book: [], rules, now });
@@ -127,7 +130,8 @@ test("exits are stop, hard target, one-point trail, or a completed 5m close belo
   assert.equal(stepShadowPosition(hold, { ...quote, pnlPct: 1.85 }, rules).exit, null);
   assert.equal(evaluateExit({ ...hold, peakPnlPct: 2, pocValid: false }, { ...quote, pnlPct: 1 }, rules).rule, "trail");
   assert.equal(evaluateExit({ ...hold, peakPnlPct: 2, pocValid: false }, { ...quote, pnlPct: 1.01 }, rules).action, null);
-  assert.equal(evaluateExit({ ...hold, peakPnlPct: 4, pocValid: false }, { ...quote, pnlPct: 5 }, rules).rule, "hard-take-profit");
+  assert.equal(evaluateExit({ ...hold, peakPnlPct: 4, pocValid: false }, { ...quote, pnlPct: 5 }, rules).action, null);
+  assert.equal(evaluateExit({ ...hold, peakPnlPct: 4, pocValid: false }, { ...quote, pnlPct: 10 }, rules).rule, "hard-take-profit");
   assert.equal(evaluateExit({ ...hold, peakPnlPct: 0, pocValid: false }, { ...quote, pnlPct: -17 }, rules).rule, "stop");
   assert.equal(evaluateExit(hold, { ...quote, pnlPct: 0.2 }, rules).action, null);
   assert.equal(evaluateExit(hold, { ...quote, pnlPct: 0.2, completed5mClose: 9.9 }, rules).rule, "poc");
@@ -162,7 +166,8 @@ test("shadow replay proposes both legs and trails out without submitting", () =>
   assert.equal(report.submitted, false);
   assert.equal(report.profile, "tradingview-vpvr");
   assert.equal(report.pocValid, true);
-  assert.equal(report.legs[0].amountSol, 0.25);
+  assert.equal(report.legs[0].amountSol, 0.2);
+  assert.equal(report.legs[1].amountSol, 0.3);
   assert.equal(report.legs[1].strategy, "bid_ask");
   assert.deepEqual(report.trace.map(step => step.exit), [null, null, null, null, "trail"]);
 });
