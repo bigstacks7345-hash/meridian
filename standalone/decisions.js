@@ -86,6 +86,14 @@ function openOnMint(book, mint) {
 }
 
 function triggerOf(signal) {
+  if (signal?.source === "discovery") {
+    return {
+      source: "discovery",
+      pool: signal.pool ?? null,
+      binStep: signal.discovery?.binStep ?? null,
+      liquidityUsd: signal.discovery?.liquidityUsd ?? null,
+    };
+  }
   if (signal?.source === "fabriq") {
     const alert = signal.fabriqAlert || {};
     return {

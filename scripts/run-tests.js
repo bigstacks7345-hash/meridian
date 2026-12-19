@@ -41,6 +41,8 @@ const steps = [
     "test/owner-strategy.test.js",
     "test/runtime-market.test.js",
     "test/gmgn-auth.test.js",
+    "test/loosen-filters.test.js",
+    "test/discovery.test.js",
     "test/runtime-signal.test.js",
     "test/fabriq.test.js",
     "test/decisions.test.js",
