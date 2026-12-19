@@ -29,6 +29,7 @@ import { recordPositionSnapshot } from "../pool-memory.js";
 import { getDeterministicCloseRule, computeBinsBelow } from "../exit-rules.js";
 import { startAdmin } from "./telegram-admin.js";
 import { planShadowEntry, stepShadowBook } from "../strategy/shadow.js";
+import { binIdForPrice, paperDailyRollup, paperExitSummary } from "../strategy/paper-position.js";
 import { evaluateEntry, formatScreenSummary } from "../strategy/rules.js";
 import { enrichMissingMarket } from "../strategy/pool-fallbacks.js";
 import { liquidityCloseSummary, simulateLiquidity } from "../strategy/liquidity-management.js";
@@ -679,10 +680,67 @@ async function finalRecheck(signal, screened) {
 
 // One management pass: trailing/rule exits and fee claims. Never triggers
 // screening — an empty portfolio just waits for the next convergence signal.
+export async function markShadowPaperBook(now = Date.now()) {
+  const book = Array.isArray(store?.data?.shadowBook) ? store.data.shadowBook : [];
+  if (!book.some(position => position.status === "proposed")) return book;
+  const next = [];
+  for (const position of book) {
+    if (position.status !== "proposed" || !position.poolAddress || !position.range) {
+      next.push(position);
+      continue;
+    }
+    let pool;
+    try { pool = await poolDetail(position.poolAddress, "5m"); }
+    catch (error) {
+      log("paper", `SHADOW / paper mark skipped ${position.mint?.slice(0, 8)}: ${error.message}`);
+      next.push(position);
+      continue;
+    }
+    const price = Number(pool.pool_price);
+    const binStep = Number(position.binStep ?? pool.pool_config?.bin_step ?? pool.dlmm_params?.bin_step);
+    const activeBin = Number.isFinite(Number(pool.active_bin)) ? Number(pool.active_bin) : binIdForPrice(price, binStep);
+    const lowerBin = binIdForPrice(position.range.lower, binStep);
+    const upperBin = binIdForPrice(position.range.upper, binStep);
+    const feePct = Number(pool.base_fee_percentage ?? pool.fee_pct);
+    const tick = {
+      at: now,
+      mint: position.mint,
+      activeBin,
+      lowerBin: position.lowerBin ?? lowerBin,
+      upperBin: position.upperBin ?? upperBin,
+      binStep,
+      price,
+      quotePrice: price,
+      priceDenomination: "quote",
+      pnlDenomination: "quote",
+      volumeUsd: Number(pool.volume),
+      poolVolume5mUsd: Number(pool.volume),
+      poolTvlUsd: Number(pool.tvl),
+      liquidityUsd: Number(pool.tvl),
+      feeRate: Number.isFinite(feePct) ? feePct / 100 : null,
+      solPriceUsd: Number(pool.token_y?.price) || null,
+    };
+    const reviewed = reviewShadowBook([position], tick);
+    const updated = reviewed.book[0];
+    if (reviewed.exits.length) {
+      const summary = paperExitSummary(updated, { solPriceUsd: tick.solPriceUsd });
+      updated.paperPnlSol = updated.liquidity?.paperValueSol == null ? null : updated.liquidity.paperValueSol + (updated.liquidity.feesEarnedSol || 0) - (updated.liquidity.estimatedCostSol || 0) - (updated.liquidity.slippageSol || 0) - (updated.totalSol || 0.5);
+      updated.paperDay = new Date(now).toISOString().slice(0, 10);
+      log("paper", summary);
+      void notify(summary);
+    }
+    next.push(updated);
+  }
+  store.data.shadowBook = next;
+  store.save();
+  return next;
+}
+
 export async function manageOnce() {
   if (manageBusy || shuttingDown) return null;
   manageBusy = true;
   try {
+    await markShadowPaperBook();
     const live = await getMyPositions({ force: true }).catch(() => null);
     if (!live || live.error || !Array.isArray(live.positions)) {
       log("manage_warn", "Position read unavailable — holding this cycle");
@@ -774,6 +832,14 @@ function startHeartbeat() {
     log("heartbeat", `mode=${mode} | monitor tx=${stats.transactions ?? 0} entries=${stats.entries ?? 0} lag=${lag} pending=${pending} errors=${stats.errors ?? 0} | signals active=${active} pursuing=${activePursuits} queued=${signalQueue.length}`);
     store.prune();
     store.save();
+    const day = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    if (store.data.paperRollupDay !== day) {
+      const line = paperDailyRollup(store.data.shadowBook || [], day);
+      store.data.paperRollupDay = day;
+      store.save();
+      log("paper", line);
+      void notify(line);
+    }
   }, 60_000);
 }
 
@@ -963,6 +1029,7 @@ export async function startStandalone() {
   timers.manage = setInterval(() => { void manageOnce(); }, Math.max(1, config.schedule.managementIntervalMin) * 60_000);
   startPnlPoller();
   startHeartbeat();
+  timers.paper = setInterval(() => { void markShadowPaperBook().catch(error => log("paper", `SHADOW / paper mark failed: ${error.message}`)); }, 30_000);
   void manageOnce();
   stopAdmin = startAdmin({
     monitor,

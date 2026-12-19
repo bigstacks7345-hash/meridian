@@ -1,6 +1,8 @@
 // Shadow simulation of HawkFi-style auto-compound and reshape.
 // This module has no transaction builder and no submit path. `execute` is ignored.
 
+import { binIdForPrice, estimateFees, holdingsValueSol, markHoldings, moveCostSol, redistributeHoldings, seedHoldings } from "./paper-position.js";
+
 function finite(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
@@ -29,6 +31,13 @@ function blankState(rules) {
     compounds: 0,
     reshapes: 0,
     profitTakes: 0,
+    rebalances: 0,
+    holdings: null,
+    feesEarnedUsd: 0,
+    feesEarnedSol: 0,
+    lastFeeAt: null,
+    lastActiveBin: null,
+    slippageSol: 0,
     estimatedCostSol: 0,
     estimatedCostUsd: 0,
     estimatedExtraFeesUsd: 0,
@@ -52,9 +61,12 @@ function weights(shape, lower, upper, center) {
   const spot = bins.map(() => 1);
   const curve = bins.map(bin => 1 / (1 + Math.abs(bin - center)));
   const bidask = bins.map(bin => 1 + Math.abs(bin - center));
+  const mix = (spotWeight, bidWeight) => spot.map((value, index) => spotWeight * value + bidWeight * bidask[index]);
   const raw = shape === "curve" ? curve
     : shape === "bidask" ? bidask
-    : shape === "spot_bidask_5050" ? spot.map((value, index) => 0.5 * value + 0.5 * bidask[index])
+    : shape === "spot_bidask_5050" ? mix(0.5, 0.5)
+    : shape === "spot_bidask_4060" ? mix(0.4, 0.6)
+    : shape === "spot_bidask_6040" ? mix(0.6, 0.4)
     : spot;
   const sum = raw.reduce((total, value) => total + value, 0);
   return bins.map((bin, index) => ({ bin, share: raw[index] / sum }));
@@ -179,8 +191,8 @@ export function simulateLiquidity(position, observation = {}, rules = {}, now = 
   const state = next.liquidity;
   const events = [];
   const active = finite(observation.activeBin);
-  const lower = finite(observation.lowerBin ?? state.lowerBin ?? position?.lowerBin);
-  const upper = finite(observation.upperBin ?? state.upperBin ?? position?.upperBin);
+  let lower = finite(state.rebalanceLower ?? observation.lowerBin ?? state.lowerBin ?? position?.lowerBin);
+  let upper = finite(state.rebalanceUpper ?? observation.upperBin ?? state.upperBin ?? position?.upperBin);
   if (lower != null) state.lowerBin = lower;
   if (upper != null) state.upperBin = upper;
   if (state.entryBin == null && active != null) state.entryBin = active;
@@ -189,7 +201,20 @@ export function simulateLiquidity(position, observation = {}, rules = {}, now = 
     state.lastReshapeAt = position?.openedAt ?? now;
     state.shape = rules?.reshapeLiquidity?.startShape || "curve";
     state.bins = fullDistribution(state.shape, lower, upper, active);
+    state.holdings = seedHoldings({
+      totalSol: position?.totalSol ?? rules.sizeSol ?? 0.5,
+      lowerBin: lower,
+      upperBin: upper,
+      activeBin: active,
+      shares: state.bins,
+    });
+    state.lastActiveBin = active;
   }
+  if (state.holdings && active != null && state.lastActiveBin != null && active !== state.lastActiveBin) {
+    state.holdings = markHoldings(state.holdings, state.lastActiveBin, active, observation.binStep ?? position?.binStep);
+    state.lastActiveBin = active;
+  }
+  accruePaperFees(state, position, observation, rules, now);
 
   const reshape = rules.reshapeLiquidity || {};
   const compound = rules.autoCompound || {};
@@ -239,19 +264,61 @@ export function simulateLiquidity(position, observation = {}, rules = {}, now = 
     reshapedThisTick = true;
   }
 
+  const rebalance = rules.rebalanceLiquidity || {};
+  const binsAbove = clampInt(rebalance.binsAbove, 1, 50, 2);
+  if (!reshapedThisTick && rebalance.enabled === true && active != null && lower != null && upper != null && active - upper >= binsAbove) {
+    const span = upper - lower;
+    const nextUpper = active;
+    const nextLower = active - span;
+    const shape = rebalance.shape || "spot_bidask_4060";
+    events.push(event("rebalance", position, observation, now, {
+      reason: "up-only rebalance",
+      binsAbove: active - upper,
+      activeBin: active,
+      lowerBin: nextLower,
+      upperBin: nextUpper,
+      binsBelow: span,
+      binsAboveRange: 0,
+      shape,
+      swap: false,
+      estimatedCostSol: cost.sol,
+      estimatedCostUsd: cost.usd,
+    }));
+    state.lowerBin = nextLower;
+    state.upperBin = nextUpper;
+    state.rebalanceLower = nextLower;
+    state.rebalanceUpper = nextUpper;
+    state.bins = fullDistribution(shape, nextLower, nextUpper, active);
+    state.shape = shape;
+    state.anchorBin = active;
+    state.lastReshapeAt = now;
+    state.rebalances = (state.rebalances || 0) + 1;
+    next.lowerBin = nextLower;
+    next.upperBin = nextUpper;
+    lower = nextLower;
+    upper = nextUpper;
+    reshapedThisTick = true;
+  }
+
   if (!reshapedThisTick && reshape.enabled !== false && active != null && state.anchorBin != null && lower != null && upper != null) {
-    const buffered = inFlipBuffer(active, lower, upper, buffer);
+    const bufferOn = reshape.flipBuffer !== false;
+    const buffered = bufferOn && inFlipBuffer(active, lower, upper, buffer);
     const entered = buffered && !state.inBuffer;
     const pumpAllowed = clampInt(reshape.pumpAllowedBinMovement, 1, 200, 20);
-    const pumpWindow = clampInt(reshape.pumpReshapeBins, 1, 200, 20);
+    const pumpWindow = reshape.reshapeWholeSolSide === true ? null : clampInt(reshape.pumpReshapeBins, 1, 200, 20);
     const delta = active - state.anchorBin;
     const direction = delta < 0 || (buffered && active <= lower + buffer) ? "down" : "up";
+    const atLeast = reshape.trigger === "at_least";
     const moved = reshape.mode === "both_sides"
-      ? Math.abs(delta) > allowed
-      : (direction === "down" ? -delta > allowed : delta > pumpAllowed);
+      ? (atLeast ? Math.abs(delta) >= allowed : Math.abs(delta) > allowed)
+      : (direction === "down"
+        ? (atLeast ? -delta >= allowed : -delta > allowed)
+        : (atLeast ? delta >= pumpAllowed : delta > pumpAllowed));
     const desired = reshape.mode === "both_sides"
       ? (buffered ? (reshape.alternateShape || "spot_bidask_5050") : (reshape.startShape || "curve"))
-      : (reshape.oneSideShape || "spot_bidask_5050");
+      : (direction === "down"
+        ? (reshape.dumpShape || reshape.oneSideShape || "spot_bidask_5050")
+        : (reshape.pumpShape || reshape.oneSideShape || "spot_bidask_5050"));
     if ((entered || moved) && waited && state.bins?.length) {
       const plan = sidePlan(reshape, direction);
       const beforeBins = state.bins.map(row => ({ ...row }));
@@ -295,6 +362,8 @@ export function simulateLiquidity(position, observation = {}, rules = {}, now = 
       if (uplift != null) state.estimatedExtraFeesUsd += uplift;
     }
     state.inBuffer = buffered;
+    lower = state.lowerBin;
+    upper = state.upperBin;
   }
 
   const { tokenFresh, solFresh, fresh } = freshSideFees(observation, state);
@@ -347,18 +416,60 @@ export function simulateLiquidity(position, observation = {}, rules = {}, now = 
     } : null;
   }
 
+  if (events.length && state.bins?.length && active != null) {
+    state.holdings = redistributeHoldings(state.holdings, state.bins, active);
+    const movedSol = holdingsValueSol(state.holdings, observation.price ?? observation.quotePrice ?? position?.livePrice) ?? 0;
+    const charged = moveCostSol({
+      movedSol: movedSol * (events.at(-1)?.reshapedShare ?? 1),
+      slippageBps: rules.paperSlippageBps ?? 30,
+      txCostSol: cost.sol,
+    });
+    state.slippageSol = (state.slippageSol || 0) + charged.slippageSol;
+  }
+  const quote = finite(observation.price ?? observation.quotePrice ?? position?.livePrice);
+  state.paperValueSol = holdingsValueSol(state.holdings, quote);
+
   return { position: next, events, executed: false };
+}
+
+function accruePaperFees(state, position, observation, rules, now) {
+  const at = finite(observation.at) ?? now;
+  const elapsed = state.lastFeeAt == null ? 0 : Math.max(0, at - state.lastFeeAt);
+  state.lastFeeAt = at;
+  if (!(elapsed > 0)) return;
+  const solPrice = finite(observation.solPriceUsd);
+  const sizeSol = finite(position?.totalSol) ?? finite(rules.sizeSol) ?? 0.5;
+  const positionUsd = solPrice != null ? sizeSol * solPrice : null;
+  const estimated = estimateFees({
+    volumeUsd: observation.volumeUsd ?? observation.poolVolume5mUsd,
+    feeRate: observation.feeRate,
+    positionUsd,
+    poolTvlUsd: observation.poolTvlUsd ?? observation.liquidityUsd,
+    elapsedMs: elapsed,
+  });
+  if (!estimated.ok) {
+    state.feeNote = estimated.reason;
+    return;
+  }
+  state.feesEarnedUsd = (state.feesEarnedUsd || 0) + estimated.feesUsd;
+  if (solPrice > 0) state.feesEarnedSol = (state.feesEarnedSol || 0) + estimated.feesUsd / solPrice;
+  state.feeNote = null;
 }
 
 function event(kind, position, observation, now, fields) {
   return {
     type: "liquidity-sim",
     kind,
+    label: "SHADOW / paper",
     simulated: true,
     executed: false,
     executionDisabled: true,
     positionId: position?.id ?? null,
     at: new Date(observation.at ?? now).toISOString(),
+    price: finite(observation.price ?? observation.quotePrice),
+    lowerBin: fields.lowerBin ?? position?.liquidity?.lowerBin ?? null,
+    upperBin: fields.upperBin ?? position?.liquidity?.upperBin ?? null,
+    shape: fields.shape ?? fields.shapeAfter ?? null,
     ...fields,
   };
 }

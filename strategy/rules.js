@@ -275,7 +275,10 @@ export function entryRange(entryPrice, support, binStep, rules) {
   if (entry == null || entry <= 0 || line == null || line <= 0 || step == null || step <= 0) {
     return { ok: false, reason: "range inputs unavailable" };
   }
-  const rawLower = line * (1 - rules.supertrendDiscount);
+  const target = num(rules.rangeTargetBelowEntry);
+  const rawLower = target != null && target > 0 && target < 1
+    ? entry * (1 - target)
+    : line * (1 - rules.supertrendDiscount);
   const shallow = entry * (1 - rules.rangeMinBelowEntry);
   const deep = entry * (1 - rules.rangeMaxBelowEntry);
   const lower = Math.min(shallow, Math.max(deep, rawLower));

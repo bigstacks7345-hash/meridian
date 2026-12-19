@@ -49,6 +49,7 @@ export function planShadowEntry({ signal, snapshot, book = [], rules, now }) {
     totalSol: sized.totalSol,
     legs: sized.legs,
     range,
+    binStep: snapshot.binStep,
     rsi: entry.display.rsi,
     rsiSma: entry.display.rsiSma,
     bollinger: entry.display.bollinger,

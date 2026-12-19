@@ -50,6 +50,7 @@ const steps = [
     "test/state-isolation.test.js",
     "test/entry-guards.test.js",
     "test/liquidity-sim.test.js",
+    "test/og-flip-paper.test.js",
     "test/sea-state.test.js",
     "test/coin-cycles.test.js",
     "test/dashboard.test.js",
