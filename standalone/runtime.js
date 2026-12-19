@@ -900,7 +900,7 @@ function startDiscoveryWatch() {
     pollSec: rules.poolDiscoveryPollSec,
     fetchImpl: (...args) => globalThis.fetch(...args),
     log: message => log("discovery", message),
-    onPools: pools => { ingestDiscoveryPools(pools); },
+    onPools: pools => ingestDiscoveryPools(pools),
   });
   void poller.start();
   log("discovery", `Watching Meteora DLMM pools every ${rules.poolDiscoveryPollSec}s (maxNew=${rules.poolDiscoveryMaxNew})`);
