@@ -65,7 +65,7 @@ node cli.js close --position ADDRESS --dry-run
 node cli.js performance
 ```
 
-`screen --mint` is read-only and never deploys. New entries are available only through wallet convergence. Manual close, claim, and swap operations remain available; pass `--dry-run` to force the non-broadcast return. A live close swaps the base token back to SOL unless `--skip-swap` is set. Run `help` for arguments. The CLI no longer writes skills into your home directory.
+`screen --mint` is read-only and never deploys. `requireWalletConfluence` defaults to false, so a watched-wallet buy is logged and does not gate an entry. Candidates come from the Meteora DLMM pool poll and from Fabriq HOT alerts. Set `requireWalletConfluence` to true to restore the two-wallet rule. Manual close, claim, and swap operations remain available; pass `--dry-run` to force the non-broadcast return. A live close swaps the base token back to SOL unless `--skip-swap` is set. Run `help` for arguments. The CLI no longer writes skills into your home directory.
 
 For a managed daemon:
 
